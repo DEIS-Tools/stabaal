@@ -384,6 +384,17 @@ class InverseTableau {
     void ResetProductSlot(QubitSize q) noexcept;
 
     /**
+     * Reset a product slot and mark its storage reusable.
+     * @param q Physical tableau slot.
+     */
+    void MakeSlotReusable(QubitSize q) noexcept;
+
+    /**
+     * Reclaim hidden slots that became product qubits after measurement.
+     */
+    void ReclaimPurificationSlots() noexcept;
+
+    /**
      * Apply a phase operation to a physical tableau slot.
      * @param q Physical tableau slot.
      * @param phase_rule Phase exponent used to update the generator sign.
@@ -391,9 +402,9 @@ class InverseTableau {
     void ApplyPhase(QubitSize q, PhaseExponent phase_rule) noexcept;
 
     /**
-     * Remove reusable slots and shrink storage when the contraction threshold is met.
+     * Remove reusable slots and shrink storage when the threshold is met and allocation succeeds.
      */
-    void Contract();
+    void Contract() noexcept;
 
     /**
      * Remove a reset product slot while preserving the remaining tableau state.

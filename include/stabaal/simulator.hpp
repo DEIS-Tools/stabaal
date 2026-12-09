@@ -16,8 +16,8 @@ namespace stabaal {
  */
 template <typename T>
 concept SimulationBackend =
-    std::constructible_from<T, QubitSize> && requires(T& backend, const T& const_backend, QubitId q,
-                                                      QubitId c, QubitId t, bool outcome) {
+    std::constructible_from<T, QubitSize> &&
+    requires(T& backend, const T& const_backend, QubitId q, QubitId c, QubitId t, bool outcome) {
         { const_backend.NumQubits() } noexcept -> std::same_as<QubitSize>;
         { backend.Add() } -> std::same_as<QubitId>;
         { backend.Discard(q) } -> std::same_as<void>;
