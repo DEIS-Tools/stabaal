@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "row_ops.hpp"
 #include "stabaal/detail/bit_ops.hpp"
 #include "stabaal/detail/pauli_string_view.hpp"
 #include "stabaal/detail/random.hpp"
@@ -619,14 +620,43 @@ void InverseTableau::Contract() noexcept try {
 __attribute__((target_clones("popcnt", "default"))) void InverseTableau::CleanUpAndCollapse(
     const QubitSize pivot, const ConstBitWordSpan targets, const bool apply_s_dagger,
     const bool pivot_outcome) noexcept {
-    for (std::size_t basis{0}; basis < kBasisCount; ++basis) {
-        const auto signs{Flags(basis)};
-        for (QubitSize generator_index{0}; generator_index < num_slots_; ++generator_index) {
-            auto gen{PhysicalGenerator(generator_index, basis)};
-            const bool flip{gen.CleanUp(pivot, targets, apply_s_dagger, pivot_outcome)};
-            FlipBit(signs, generator_index, flip);
+    const auto clean = [&](const auto used) {
+        for (std::size_t basis{0}; basis < kBasisCount; ++basis) {
+            const auto signs{Flags(basis)};
+            for (QubitSize generator_index{0}; generator_index < num_slots_; ++generator_index) {
+                auto gen{PhysicalGenerator(generator_index, basis)};
+                const bool flip{gen.CleanUp(pivot, used, apply_s_dagger, pivot_outcome)};
+                FlipBit(signs, generator_index, flip);
+            }
         }
+    };
+
+    // Select the row width once per measurement so short cleanup loops can be unrolled.
+    switch (targets.size()) {
+        case 1:
+            clean(targets.first<1>());
+            return;
+        case 2:
+            clean(targets.first<2>());
+            return;
+        case 3:
+            clean(targets.first<3>());
+            return;
+        default:
+            break;
     }
+#ifdef STABAAL_AVX2_DISPATCH
+    if (avx2::CanUse(targets.size())) {
+        for (std::size_t basis{0}; basis < kBasisCount; ++basis) {
+            const auto first_row{RowWords(kPauliComponents * basis * capacity_)};
+            avx2::CleanUpAndCollapse(first_row.data(), Flags(basis), num_slots_, pivot, targets,
+                                     apply_s_dagger, pivot_outcome);
+        }
+
+        return;
+    }
+#endif
+    clean(targets);
 }
 
 void InverseTableau::Collapse(const QubitSize pivot, const bool p) noexcept {

@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 
+#include "row_ops.hpp"
 #include "stabaal/detail/bit_ops.hpp"
 #include "stabaal/types.hpp"
 
@@ -49,10 +50,13 @@ PhaseExponent XorPauliWords(const BitWordSpan xs, const BitWordSpan zs,
 
 }  // namespace
 
-// POPCNT hardware instructions
+// Packed rows of up to three words use the fixed-size overloads below.
 __attribute__((target_clones("popcnt", "default"))) PhaseExponent
 XorWordsWithPhase(const BitWordSpan xs, BitWord* const zs, const BitWord* const other_xs,
                   const BitWord* const other_zs) noexcept {
+#ifdef STABAAL_AVX2_DISPATCH
+    if (avx2::CanUse(xs.size())) return avx2::Multiply(xs, zs, other_xs, other_zs);
+#endif
     return XorPauliWords(xs, {zs, xs.size()}, {other_xs, xs.size()}, {other_zs, xs.size()});
 }
 
@@ -196,26 +200,12 @@ bool PauliStringView::CleanUp(const QubitSize pivot, const ConstBitWordSpan targ
                               const bool apply_s_dagger,
                               const std::optional<bool> pivot_outcome) noexcept {
     const bool x{GetX(pivot)};
-    bool z{GetZ(pivot)};
+    const bool z{GetZ(pivot)};
     assert(targets.size() <= num_words_);
     const auto [z_count, overlap_parity]{CleanUpWords(xs_, zs_, targets, x)};
-    const bool parity{z_count % 2 != 0};
-
-    // Only generators with X at the pivot can change sign
-    bool flip{(parity && !z) != ((z_count & 2U) != 0)};
-    flip = flip != overlap_parity;
-    z = z != parity;
-    const bool rotated_z{z != (apply_s_dagger && x)};
-    if (pivot_outcome.has_value()) {
-        flip = flip != (*pivot_outcome != (z && !apply_s_dagger));
-        SetX(pivot, rotated_z);
-        SetZ(pivot, x);
-    } else {
-        flip = flip != (apply_s_dagger && !z);
-        SetZ(pivot, rotated_z);
-    }
-
-    return x && flip;
+    const bool negative{((z_count & 2U) != 0) != overlap_parity};
+    return UpdatePivot(XWords(), ZWords(), pivot, x, z, (z_count & 1U) != 0, negative,
+                       apply_s_dagger, pivot_outcome);
 }
 
 PhaseExponent PauliStringView::XorWithPhase(const PauliStringView& other,

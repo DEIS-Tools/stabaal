@@ -58,7 +58,8 @@ TEST_CASE("Packed Pauli products match the general multiplication", "[pauli][pha
 }
 
 TEST_CASE("PauliStringView products agree with single-qubit Pauli multiplication", "[pauli]") {
-    const auto n{GENERATE(0U, 1U, 63U, 64U, 65U, 127U, 128U, 129U, 10000U)};
+    const auto n{GENERATE(0U, 1U, 63U, 64U, 65U, 127U, 128U, 129U, 192U, 193U, 256U, 257U, 321U,
+                          385U, 449U, 512U, 513U, 10000U)};
     constexpr std::array<std::array<int, 4>, 4> phases{
         {{0, 0, 0, 0}, {0, 0, 3, 1}, {0, 1, 0, 3}, {0, 3, 1, 0}}};
     std::mt19937 rng{42};

@@ -185,6 +185,41 @@ TEST_CASE("InverseTableau gates and measurements agree with state-vector simulat
     }
 }
 
+TEST_CASE("Measurements across packed words agree with a five-qubit state vector",
+          "[inverse_tableau][measurement][growth]") {
+    const QubitSize n{GENERATE(192U, 193U, 256U, 257U, 321U, 385U, 449U, 512U, 513U, 1025U, 2049U)};
+    InverseTableau tableau{n - 1};
+    // Growing before the circuit also exercises strides larger than the active word count.
+    const std::array<QubitId, 5> ids{0, 64, n / 2, n - 2, tableau.Add()};
+    StateVector reference{ids.size()};
+    std::mt19937 choices{42};
+    for (unsigned step{0}; step < 120; ++step) {
+        const auto q{static_cast<QubitSize>(choices() % ids.size())};
+        const auto t{static_cast<QubitSize>((q + 1 + choices() % (ids.size() - 1)) % ids.size())};
+        CAPTURE(n, step, q, t);
+        tableau.ApplyH(ids[q]);
+        reference.Apply(0, q, 0);
+        tableau.ApplyS(ids[t]);
+        reference.Apply(2, t, 0);
+        tableau.ApplyCx(ids[q], ids[t]);
+        reference.Apply(7, q, t);
+        if (step % 5 != 4) continue;
+
+        const bool x_basis{(choices() & 1U) != 0};
+        const bool outcome{(choices() & 1U) != 0};
+        if (x_basis) reference.Apply(0, q, 0);
+        const auto expectation{reference.PauliExpectation(0, std::size_t{1} << q)};
+        const auto fixed{x_basis ? tableau.IsDeterministicMeasureX(ids[q])
+                                 : tableau.IsDeterministicMeasureZ(ids[q])};
+        CHECK(fixed == (std::abs(expectation) > 0.5));
+        const auto result{x_basis ? tableau.PostselectX(ids[q], outcome)
+                                  : tableau.PostselectZ(ids[q], outcome)};
+        CHECK(result == (fixed ? expectation < 0 : outcome));
+        reference.MeasureZ(q, result);
+        if (x_basis) reference.Apply(0, q, 0);
+    }
+}
+
 TEST_CASE("Y flips X and Z eigenvalues and preserves Y eigenvalues", "[simulator][Y]") {
     const auto n{GENERATE(QubitSize{1}, QubitSize{64}, QubitSize{65}, QubitSize{129})};
     const auto basis{GENERATE(0, 1, 2)};  // Z, X, Y
