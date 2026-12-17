@@ -610,9 +610,16 @@ TEST_CASE("Simulator rejects qubit count overflow before calling the backend",
 TEST_CASE("GHZ measurement parity preserves phases across word boundaries",
           "[inverse_tableau][measurement]") {
     const QubitSize n{GENERATE(QubitSize{1}, QubitSize{2}, QubitSize{63}, QubitSize{64},
-                               QubitSize{65}, QubitSize{129})};
+                               QubitSize{65}, QubitSize{127}, QubitSize{128}, QubitSize{129},
+                               QubitSize{191}, QubitSize{192}, QubitSize{193}, QubitSize{255},
+                               QubitSize{256}, QubitSize{257}, QubitSize{511}, QubitSize{512},
+                               QubitSize{513})};
+    const bool grow{GENERATE(false, true)};
     const unsigned phase{GENERATE(0U, 1U, 2U, 3U)};
-    InverseTableau tableau{n};
+    CAPTURE(n, grow, phase);
+    // Growth can leave a whole spare word between a generator's active X and Z words.
+    InverseTableau tableau{grow ? n - 1 : n};
+    if (grow) tableau.Add();
     tableau.ApplyH(0);
     for (QubitSize q{1}; q < n; ++q) tableau.ApplyCx(0, q);
     for (unsigned i{0}; i < phase; ++i) tableau.ApplyS(0);
@@ -1241,6 +1248,51 @@ TEST_CASE("PostselectX works correctly") {
         CHECK(tableau.PostselectX(0, 1) == 1);
         CHECK(tableau.PostselectX(1, 0) == 0);
     }
+}
+
+TEST_CASE("Postselection leaves deterministic observables unchanged", "[simulator][measurement]") {
+    Simulator<> sim{3};
+    sim.X(1);
+    sim.H(2);
+    CHECK(sim.PostselectZ(1, true));
+    CHECK_FALSE(sim.PostselectX(2, false));
+    CHECK(sim.PostselectZ(1, false));
+    CHECK_FALSE(sim.PostselectX(2, true));
+    CHECK(sim.IsDeterministicMeasureZ(0));
+    CHECK_FALSE(sim.MeasureZ(0));
+    CHECK(sim.MeasureZ(1));
+    CHECK_FALSE(sim.MeasureX(2));
+}
+
+TEST_CASE("Measuring a local pair after a swap preserves its neighbors",
+          "[simulator][measurement]") {
+    const bool outcome{GENERATE(false, true)};
+    const bool measure_x{GENERATE(false, true)};
+    Simulator<> sim{512};
+    sim.X(511);
+    sim.H(1);
+    sim.Cx(1, 64);
+    // Transfer a Y generator to a slot whose pivot is in another word.
+    sim.S(0);
+    sim.H(0);
+    sim.Cx(0, 511);
+    sim.Cx(511, 0);
+    sim.Cx(0, 511);
+    if (measure_x) {
+        sim.H(511);
+        REQUIRE_FALSE(sim.IsDeterministicMeasureX(511));
+        CHECK(sim.PostselectX(511, outcome) == outcome);
+        CHECK(sim.MeasureX(511) == outcome);
+    } else {
+        REQUIRE_FALSE(sim.IsDeterministicMeasureZ(511));
+        CHECK(sim.PostselectZ(511, outcome) == outcome);
+        CHECK(sim.MeasureZ(511) == outcome);
+    }
+    CHECK(sim.MeasureZ(0));
+    REQUIRE_FALSE(sim.IsDeterministicMeasureZ(1));
+    CHECK(sim.PostselectZ(1, outcome) == outcome);
+    REQUIRE(sim.IsDeterministicMeasureZ(64));
+    CHECK(sim.MeasureZ(64) == outcome);
 }
 
 TEST_CASE("Postselection honors the requested outcome for signed observables",

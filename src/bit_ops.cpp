@@ -54,7 +54,7 @@ std::size_t WordCount(const std::size_t num_bits) noexcept {
 }
 
 bool GetBit(const ConstBitWordSpan words, const std::size_t index) noexcept {
-    return (GetWord(words, index) & GetMask(index)) != 0;
+    return ((GetWord(words, index) >> GetWordOffset(index)) & 1U) != 0;
 }
 
 void SetBit(const BitWordSpan words, const std::size_t index, const bool value) noexcept {

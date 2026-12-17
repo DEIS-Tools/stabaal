@@ -2,6 +2,8 @@
 #define STABAAL_DETAIL_PAULI_STRING_VIEW_HPP
 
 #include <cstddef>
+#include <optional>
+#include <span>
 
 #include "stabaal/types.hpp"
 
@@ -61,6 +63,27 @@ class PauliStringView {
     void SwapXZ(QubitSize index) noexcept;
 
     /**
+     * Whether every active position except the pivot is identity.
+     * @param pivot Position allowed to contain a non-identity Pauli.
+     * @param num_qubits Number of active positions.
+     */
+    [[nodiscard]] bool IsLocalTo(QubitSize pivot, QubitSize num_qubits) const noexcept;
+
+    struct MeasurementCorrection {
+        bool apply_s_dagger;
+        bool flip_sign;
+    };
+
+    /**
+     * Fill the cleanup targets and predict the measured generator's sign change.
+     * @param pivot Position of an X or Y in the measured generator.
+     * @param targets Output words for all X components except the pivot.
+     * @return Pivot rotation and sign change caused by cleanup.
+     */
+    [[nodiscard]] MeasurementCorrection PrepareMeasurement(QubitSize pivot,
+                                                           BitWordSpan targets) const noexcept;
+
+    /**
      * Prepare cleanup for a random measurement.
      * @param pivot Pivot position.
      * @param targets Output parameter. Contains 1 everywhere where Pauli has an X component
@@ -73,13 +96,13 @@ class PauliStringView {
      * Update this Pauli string by applying Cx from the pivot to each target,
      * followed by S dagger on the pivot if needed.
      * @param pivot Pivot position.
-     * @param targets Contains 1 everywhere where Pauli has an X component (excluding pivot), and 0
-     * everywhere else.
+     * @param targets Bits marking cleanup targets. An empty span means there are no Cx gates.
      * @param apply_s_dagger Whether to apply S dagger after the CX gates.
+     * @param pivot_outcome If present, also collapse the pivot to this outcome.
      * @return Whether this Pauli string's sign must flip.
      */
-    [[nodiscard]] bool CleanUp(QubitSize pivot, ConstBitWordSpan targets,
-                               bool apply_s_dagger) noexcept;
+    [[nodiscard]] bool CleanUp(QubitSize pivot, ConstBitWordSpan targets, bool apply_s_dagger,
+                               std::optional<bool> pivot_outcome = std::nullopt) noexcept;
 
     /**
      * Multiply this Pauli string by other, storing the resulting X and Z components.
@@ -99,6 +122,30 @@ class PauliStringView {
 
     std::size_t num_words_;
 };
+
+/**
+ * Multiply dst by src in place using one 64-bit word per component.
+ * Each span has the layout `[X0, Z0]`.
+ * @return Exponent p in [0, 3] for the phase factor i^p, excluding stored signs.
+ */
+[[nodiscard]] PhaseExponent XorPackedWithPhase(std::span<BitWord, 2> dst,
+                                               std::span<const BitWord, 2> src) noexcept;
+
+/**
+ * Multiply dst by src in place using two 64-bit words per component.
+ * Each span has the layout `[X0, X1, Z0, Z1]`.
+ * @return Exponent p in [0, 3] for the phase factor i^p, excluding stored signs.
+ */
+[[nodiscard]] PhaseExponent XorPackedWithPhase(std::span<BitWord, 4> dst,
+                                               std::span<const BitWord, 4> src) noexcept;
+
+/**
+ * Multiply dst by src in place using three 64-bit words per component.
+ * Each span has the layout `[X0, X1, X2, Z0, Z1, Z2]`.
+ * @return Exponent p in [0, 3] for the phase factor i^p, excluding stored signs.
+ */
+[[nodiscard]] PhaseExponent XorPackedWithPhase(std::span<BitWord, 6> dst,
+                                               std::span<const BitWord, 6> src) noexcept;
 
 }  // namespace stabaal::detail
 

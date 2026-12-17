@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <utility>
 
 #include "pauli_string_view.hpp"
 #include "stabaal/types.hpp"
@@ -133,7 +134,7 @@ class InverseTableau {
      * Postselect on the given outcome of an X measurement.
      * @param id Qubit id.
      * @param outcome Desired outcome: false for eigenvalue +1, true for eigenvalue -1.
-     * @return The selected outcome.
+     * @return The selected outcome, or the existing outcome if deterministic.
      */
     bool PostselectX(QubitId id, bool outcome);
 
@@ -141,7 +142,7 @@ class InverseTableau {
      * Postselect on the given outcome of a Z measurement.
      * @param id Qubit id.
      * @param outcome Desired outcome: false for eigenvalue +1, true for eigenvalue -1.
-     * @return The selected outcome.
+     * @return The selected outcome, or the existing outcome if deterministic.
      */
     bool PostselectZ(QubitId id, bool outcome);
 
@@ -313,12 +314,36 @@ class InverseTableau {
     std::uint64_t highest_id_version_{0};
 
     /**
+     * Whether every physical slot is live and its index is also its qubit ID.
+     */
+    [[nodiscard]] bool HasDirectIds() const noexcept;
+
+    /**
+     * Whether an in-range physical slot is neither discarded nor hidden for purification.
+     */
+    [[nodiscard]] bool IsActiveSlot(QubitSize slot) const noexcept;
+
+    /**
      * Validate a qubit ID and find its physical tableau slot.
      * @param id Qubit ID to resolve.
      * @return Physical tableau slot for the active qubit.
      * @throws std::out_of_range If the ID is not active.
      */
     [[nodiscard]] QubitSize ResolveQubit(QubitId id) const;
+
+    /**
+     * Resolve both operands of a controlled gate before changing either generator.
+     * @return Physical slots in control, target order.
+     * @throws std::out_of_range If either ID is not active.
+     */
+    [[nodiscard]] std::pair<QubitSize, QubitSize> ResolveQubits(QubitId control,
+                                                                QubitId target) const;
+
+    /**
+     * Resolve an ID with full version, mapping, and liveness checks.
+     * @throws std::out_of_range If the ID is not active.
+     */
+    [[nodiscard]] QubitSize ResolveSlot(QubitId id) const;
 
     /**
      * Check whether a discarded qubit must be retained for purification.
@@ -393,6 +418,17 @@ class InverseTableau {
      * Reclaim hidden slots that became product qubits after measurement.
      */
     void ReclaimPurificationSlots() noexcept;
+
+    /**
+     * Replace the destination generator with i^correction times dst * src.
+     * @param dst Physical slot of the destination generator.
+     * @param dst_basis Physical basis index of the destination.
+     * @param src Physical slot of the source generator.
+     * @param src_basis Physical basis index of the source.
+     * @param correction Exponent for phase correction.
+     */
+    void MultiplyRow(QubitSize dst, std::size_t dst_basis, QubitSize src, std::size_t src_basis,
+                     PhaseExponent correction) noexcept;
 
     /**
      * Apply a phase operation to a physical tableau slot.
@@ -502,9 +538,10 @@ class InverseTableau {
      * Measure qubit q in the selected basis, collapsing the state only if the outcome is random.
      * @param q Qubit index.
      * @param basis Generator basis.
+     * @param postselected_outcome Desired outcome for a random measurement, if provided.
      * @return The outcome: false for eigenvalue +1, true for eigenvalue -1.
      */
-    bool Measure(QubitSize q, Basis basis);
+    bool Measure(QubitSize q, Basis basis, std::optional<bool> postselected_outcome = std::nullopt);
 
     /**
      * Checks wether measuring in the selected basis will be a deterministic measurement
@@ -515,24 +552,22 @@ class InverseTableau {
     [[nodiscard]] bool IsDeterministicMeasure(QubitSize q, Basis basis) const noexcept;
 
     /**
-     * Postselect on the given outcome of a nondeterministic measurement.
-     * @param q Qubit index.
-     * @param outcome Desired outcome: false for eigenvalue +1, true for eigenvalue -1.
-     * @param basis Measurement basis.
-     * @return The selected outcome.
+     * Return the first X or Y position in the measured generator, or num_slots_ if deterministic.
      */
-    bool Postselect(QubitSize q, bool outcome, Basis basis);
+    [[nodiscard]] QubitSize MeasurementPivot(QubitSize q, Basis basis) const noexcept;
 
     /**
-     * Apply measurement cleanup to every active generator and update their signs.
+     * Clean up and collapse each generator in one pass.
      * @param pivot Control position for the cleanup Cx gates.
      * @param targets Packed bits marking target positions, excluding the pivot.
      * @param apply_s_dagger Whether to apply S dagger to the pivot after the Cx gates.
+     * @param pivot_outcome Outcome of the pivot measurement.
      */
-    void CleanUp(QubitSize pivot, ConstBitWordSpan targets, bool apply_s_dagger) noexcept;
+    void CleanUpAndCollapse(QubitSize pivot, ConstBitWordSpan targets, bool apply_s_dagger,
+                            bool pivot_outcome) noexcept;
 
     /**
-     * Update all generators and signs after measurement cleanup.
+     * Collapse when there are no cleanup gates.
      * @param pivot Position selected during cleanup.
      * @param p Pivot outcome for the collapse.
      */
@@ -543,11 +578,12 @@ class InverseTableau {
      * The generator for qubit q in basis b must contain an X component.
      * @param q Qubit index.
      * @param b Measurement basis.
+     * @param pivot First X or Y position in the measured generator.
      * @param postselected_outcome Desired outcome, or std::nullopt to sample it.
      * @return The outcome: false for eigenvalue +1, true for eigenvalue -1.
      */
-    bool RandomMeasurement(QubitSize q, Basis b,
-                           std::optional<bool> postselected_outcome = std::nullopt);
+    bool RandomMeasurement(QubitSize q, Basis b, QubitSize pivot,
+                           std::optional<bool> postselected_outcome);
 };
 
 }  // namespace stabaal::detail

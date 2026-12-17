@@ -130,7 +130,7 @@ class Simulator {
      * Postselect on the given outcome of an X measurement of qubit q.
      * @param q Qubit id.
      * @param outcome Desired outcome: false for eigenvalue +1, true for eigenvalue -1.
-     * @return The selected outcome.
+     * @return The selected outcome, or the existing outcome if deterministic.
      */
     bool PostselectX(QubitId q, bool outcome) { return backend_.PostselectX(q, outcome); }
 
@@ -138,7 +138,7 @@ class Simulator {
      * Postselect on the given outcome of a Z measurement of qubit q.
      * @param q Qubit id.
      * @param outcome Desired outcome: false for eigenvalue +1, true for eigenvalue -1.
-     * @return The selected outcome.
+     * @return The selected outcome, or the existing outcome if deterministic.
      */
     bool PostselectZ(QubitId q, bool outcome) { return backend_.PostselectZ(q, outcome); }
 

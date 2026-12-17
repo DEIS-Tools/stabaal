@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <random>
+#include <span>
 #include <vector>
 
 #include "stabaal/detail/bit_ops.hpp"
@@ -16,6 +17,7 @@ using stabaal::kBitsPerWord;
 using stabaal::QubitSize;
 using stabaal::detail::PauliStringView;
 using stabaal::detail::WordCount;
+using stabaal::detail::XorPackedWithPhase;
 
 namespace {
 
@@ -29,7 +31,31 @@ struct PauliBuffer {
     std::vector<BitWord> zs;
 };
 
+template <std::size_t Words>
+void CheckPackedProduct() {
+    std::mt19937_64 rng{2026};
+    for (unsigned trial{0}; trial < 32; ++trial) {
+        CAPTURE(Words, trial);
+        std::array<BitWord, 2 * Words> dst{};
+        std::array<BitWord, 2 * Words> src{};
+        for (auto& word : dst) word = rng();
+        for (auto& word : src) word = rng();
+        auto expected{dst};
+        PauliStringView left{std::span{expected}.first(Words), std::span{expected}.last(Words)};
+        const PauliStringView right{std::span{src}.first(Words), std::span{src}.last(Words)};
+        const auto phase{left.XorWithPhase(right, Words * kBitsPerWord)};
+        CHECK(XorPackedWithPhase(std::span{dst}, std::span{src}) == phase);
+        CHECK(dst == expected);
+    }
+}
+
 }  // namespace
+
+TEST_CASE("Packed Pauli products match the general multiplication", "[pauli][phase]") {
+    CheckPackedProduct<1>();
+    CheckPackedProduct<2>();
+    CheckPackedProduct<3>();
+}
 
 TEST_CASE("PauliStringView products agree with single-qubit Pauli multiplication", "[pauli]") {
     const auto n{GENERATE(0U, 1U, 63U, 64U, 65U, 127U, 128U, 129U, 10000U)};
@@ -115,8 +141,26 @@ TEST_CASE("Word count rounds up without overflowing at the size limit", "[bits][
     CHECK(WordCount(maximum) == maximum / kBitsPerWord + 1);
 }
 
-TEST_CASE("Word cleanup matches ordered Cx and S dagger updates", "[pauli][measurement]") {
-    const auto n{GENERATE(1U, 2U, 63U, 64U, 65U, 127U, 128U, 129U, 256U, 1024U, 10000U)};
+TEST_CASE("A local generator has no X or Z outside its pivot", "[pauli][measurement]") {
+    PauliBuffer buffer{256};
+    auto row{buffer.View()};
+    constexpr QubitSize pivot{64};
+    constexpr QubitSize n{129};
+    row.SetX(pivot);
+    row.SetZ(pivot);
+    row.SetX(200);  // Spare capacity is outside the active words.
+    CHECK(row.IsLocalTo(pivot, n));
+    const auto other{GENERATE(0U, 63U, 65U, 127U, 128U)};
+    row.SetX(other);
+    CHECK_FALSE(row.IsLocalTo(pivot, n));
+    row.SetX(other, false);
+    row.SetZ(other);
+    CHECK_FALSE(row.IsLocalTo(pivot, n));
+}
+
+TEST_CASE("Word cleanup and collapse match ordered gate updates", "[pauli][measurement]") {
+    const auto n{
+        GENERATE(1U, 2U, 63U, 64U, 65U, 127U, 128U, 129U, 256U, 511U, 512U, 513U, 1024U, 10000U)};
     std::mt19937 rng{1234};
     for (unsigned trial{0}; trial < 16; ++trial) {
         const auto pivot{static_cast<QubitSize>(rng() % n)};
@@ -136,11 +180,14 @@ TEST_CASE("Word cleanup matches ordered Cx and S dagger updates", "[pauli][measu
             row.SetZ(q, expected_z[q]);
         }
         bool apply_s_dagger{measured.GetZ(pivot)};
+        bool measured_flip{false};
         bool flip{false};
         const bool x{expected_x[pivot]};
         bool z{expected_z[pivot]};
         for (QubitSize q{pivot + 1}; q < n; ++q) {
             if (!measured.GetX(q)) continue;
+            // Both the pivot and target have X in the measured generator.
+            measured_flip = measured_flip != (apply_s_dagger && measured.GetZ(q));
             apply_s_dagger = apply_s_dagger != measured.GetZ(q);
             flip = flip != (x && expected_z[q] && (expected_x[q] == z));
             expected_x[q] = expected_x[q] != x;
@@ -152,14 +199,28 @@ TEST_CASE("Word cleanup matches ordered Cx and S dagger updates", "[pauli][measu
         }
         expected_z[pivot] = z;
         CHECK(measured.MeasurementTargets(pivot, targets) == apply_s_dagger);
+        const auto correction{measured.PrepareMeasurement(pivot, targets)};
+        CHECK(correction.apply_s_dagger == apply_s_dagger);
+        CHECK(correction.flip_sign == measured_flip);
         for (QubitSize q{0}; q < n; ++q) {
             CHECK(((targets[q / kBitsPerWord] >> (q % kBitsPerWord)) & 1U) ==
                   static_cast<unsigned>(q != pivot && measured.GetX(q)));
         }
+        const auto original{row_buffer};
         CHECK(row.CleanUp(pivot, targets, apply_s_dagger) == flip);
         for (QubitSize q{0}; q < n; ++q) {
             CHECK(row.GetX(q) == expected_x[q]);
             CHECK(row.GetZ(q) == expected_z[q]);
+        }
+        row.SetX(pivot, z);
+        row.SetZ(pivot, x);
+        for (const bool outcome : {false, true}) {
+            auto collapsed{original};
+            const bool collapse_flip{x && (outcome != z)};
+            CHECK(collapsed.View().CleanUp(pivot, targets, apply_s_dagger, outcome) ==
+                  (flip != collapse_flip));
+            CHECK(collapsed.xs == row_buffer.xs);
+            CHECK(collapsed.zs == row_buffer.zs);
         }
     }
 }

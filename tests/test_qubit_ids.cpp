@@ -319,6 +319,55 @@ TEST_CASE("Repeated slot reuse rejects stale IDs without growing storage", "[sim
     }
 }
 
+TEST_CASE("Cx validates both IDs before and after slot reuse", "[simulator][ids][cx]") {
+    stabaal::Simulator<> sim{3};
+    sim.X(0);
+    sim.Discard(1);
+    CHECK_THROWS_AS(sim.Cx(0, 1), std::out_of_range);
+    CHECK_THROWS_AS(sim.Cx(1, 0), std::out_of_range);
+
+    const auto replacement{sim.Add()};
+    REQUIRE(replacement != 1);
+    CHECK_THROWS_AS(sim.Cx(0, 1), std::out_of_range);
+    CHECK_THROWS_AS(sim.Cx(1, 0), std::out_of_range);
+
+    // A fresh tableau must check the full ID before narrowing it to a slot index.
+    stabaal::Simulator<> fresh{3};
+    CHECK_THROWS_AS(fresh.Cx(0, replacement), std::out_of_range);
+    CHECK_THROWS_AS(fresh.Cx(replacement, 0), std::out_of_range);
+
+    sim.Cx(0, replacement);
+    sim.Cx(replacement, 2);
+    CHECK(sim.MeasureZ(2));
+}
+
+TEST_CASE("Hidden slots stay inaccessible when ID versions are allocated", "[simulator][ids]") {
+    stabaal::Simulator<> sim{66};
+    sim.H(0);
+    sim.Cx(0, 64);
+    sim.Discard(64);
+    const auto check_hidden = [&] {
+        CHECK_THROWS_AS(sim.H(64), std::out_of_range);
+        CHECK_THROWS_AS(sim.Cx(0, 64), std::out_of_range);
+        // Even a matching version must be rejected when it marks an inactive ID.
+        const QubitId inactive{(QubitId{1} << 32U) | 64U};
+        CHECK_THROWS_AS(sim.S(inactive), std::out_of_range);
+        CHECK_THROWS_AS(sim.MeasureX(inactive), std::out_of_range);
+    };
+    check_hidden();
+    sim.Discard(65);
+    const auto replacement{sim.Add()};
+    REQUIRE(replacement != 65);
+    check_hidden();
+    REQUIRE(sim.PostselectZ(0, true));
+    check_hidden();
+    const auto reclaimed{sim.Add()};
+    REQUIRE(reclaimed != 64);
+    sim.Cx(0, reclaimed);
+    CHECK(sim.MeasureZ(reclaimed));
+    CHECK_FALSE(sim.MeasureZ(replacement));
+}
+
 TEST_CASE("Compound backend gates validate both IDs before changing the state",
           "[simulator][ids][bounds]") {
     stabaal::detail::InverseTableau backend{1};

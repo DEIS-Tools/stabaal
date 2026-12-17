@@ -39,27 +39,32 @@ constexpr QubitSize kGrowthDivisor{4};
 static_assert(std::numeric_limits<std::size_t>::digits >=
               2 * std::numeric_limits<QubitSize>::digits);
 
-[[nodiscard]] bool Phase(const PhaseExponent exponent, const bool a_sign, const bool b_sign,
-                         const PhaseExponent phase_rule) noexcept {
-    assert(phase_rule >= 0 && phase_rule < 4);
-    const auto phase{((exponent + phase_rule) % 4 + 4) % 4};
-    assert(phase % 2 == 0);
-    return (phase == 2) != (a_sign != b_sign);
+// Widen the slot count before rounding up so the addition cannot overflow.
+[[nodiscard]] std::size_t RowStride(const QubitSize slots) noexcept {
+    return (std::size_t{slots} + kBitsPerWord - 1) / kBitsPerWord;
+}
+
+template <std::size_t Words>
+[[nodiscard]] PhaseExponent MultiplyPacked(const BitWordSpan words, const std::size_t dst,
+                                           const std::size_t src) noexcept {
+    constexpr auto size{kPauliComponents * Words};
+    return XorPackedWithPhase(words.subspan(dst * size).first<size>(),
+                              words.subspan(src * size).first<size>());
 }
 
 }  // namespace
 
 std::size_t InverseTableau::NumWords(const QubitSize capacity) noexcept {
-    return (std::size_t{4} * capacity + kFlagArrays) * WordCount(capacity);
+    return (std::size_t{4} * capacity + kFlagArrays) * RowStride(capacity);
 }
 
 BitWordSpan InverseTableau::RowWords(const std::size_t row) noexcept {
-    const auto stride{WordCount(capacity_)};
+    const auto stride{RowStride(capacity_)};
     return BitWordSpan{words_.get(), NumWords(capacity_)}.subspan(row * stride, stride);
 }
 
 ConstBitWordSpan InverseTableau::RowWords(const std::size_t row) const noexcept {
-    const auto stride{WordCount(capacity_)};
+    const auto stride{RowStride(capacity_)};
     return ConstBitWordSpan{words_.get(), NumWords(capacity_)}.subspan(row * stride, stride);
 }
 
@@ -85,7 +90,10 @@ PauliStringView InverseTableau::Generator(const QubitSize generator_index,
 PauliStringView InverseTableau::PhysicalGenerator(const QubitSize generator_index,
                                                   const std::size_t basis) noexcept {
     const auto row{kPauliComponents * (basis * capacity_ + generator_index)};
-    return {RowWords(row), RowWords(row + 1)};
+    const auto stride{RowStride(capacity_)};
+    const BitWordSpan words{words_.get(), NumWords(capacity_)};
+    const auto generator{words.subspan(row * stride, kPauliComponents * stride)};
+    return {generator.first(stride), generator.last(stride)};
 }
 
 bool InverseTableau::Sign(const QubitSize generator_index, const Basis basis) const noexcept {
@@ -110,7 +118,7 @@ InverseTableau::InverseTableau(const QubitSize num_qubits)
 }
 
 void InverseTableau::CopyRows(const InverseTableau& other) noexcept {
-    const auto used_words{WordCount(other.num_slots_)};
+    const auto used_words{RowStride(other.num_slots_)};
     if (used_words == 0) {
         return;
     }
@@ -224,29 +232,41 @@ QubitSize& InverseTableau::IdIndex(const QubitSize id_slot) noexcept {
                      std::size_t{2} * id_map_capacity_}[std::size_t{2} * id_slot];
 }
 
-QubitSize InverseTableau::ResolveQubit(const QubitId id) const {
-    if (!id_mappings_ && highest_id_version_ == 0) {
-        if (id < num_slots_ &&
-            (num_qubits_ == num_slots_ ||
-             (!GetBit(Flags(kTombstoneFlags), id) && !GetBit(Flags(kPurificationFlags), id)))) {
-            return static_cast<QubitSize>(id);
-        }
+bool InverseTableau::IsActiveSlot(const QubitSize slot) const noexcept {
+    const auto word{slot / kBitsPerWord};
+    const auto inactive{Flags(kTombstoneFlags)[word] | Flags(kPurificationFlags)[word]};
+    return ((inactive >> (slot % kBitsPerWord)) & 1U) == 0;
+}
 
-        throw std::out_of_range{"Qubit id is not active"};
+bool InverseTableau::HasDirectIds() const noexcept {
+    return !id_mappings_ && highest_id_version_ == 0 && num_qubits_ == num_slots_;
+}
+
+std::pair<QubitSize, QubitSize> InverseTableau::ResolveQubits(const QubitId control,
+                                                              const QubitId target) const {
+    if (HasDirectIds() && control < num_slots_ && target < num_slots_) {
+        return {static_cast<QubitSize>(control), static_cast<QubitSize>(target)};
     }
 
+    return {ResolveSlot(control), ResolveSlot(target)};
+}
+
+QubitSize InverseTableau::ResolveQubit(const QubitId id) const {
+    if (HasDirectIds() && id < num_slots_) {
+        return static_cast<QubitSize>(id);
+    }
+    return ResolveSlot(id);
+}
+
+QubitSize InverseTableau::ResolveSlot(const QubitId id) const {
     const auto slot{static_cast<QubitSize>(id)};
     const auto version{static_cast<std::uint32_t>(id >> 32U)};
-    const auto count{id_map_capacity_ != 0 ? num_ids_ : num_slots_};
-    if (slot < count && (version & 1U) == 0 && Version(slot) == version) {
-        if (id_map_capacity_ != 0) {
-            return IdIndex(slot);
-        }
-
-        if (num_qubits_ == num_slots_ ||
-            (!GetBit(Flags(kTombstoneFlags), slot) && !GetBit(Flags(kPurificationFlags), slot))) {
-            return slot;
-        }
+    if (!id_mappings_) {
+        if (slot < num_slots_ && version == highest_id_version_ && IsActiveSlot(slot)) return slot;
+    } else if (id_map_capacity_ == 0) {
+        if (slot < num_slots_ && (version & 1U) == 0 && Version(slot) == version) return slot;
+    } else if (slot < num_ids_ && (version & 1U) == 0 && Version(slot) == version) {
+        return IdIndex(slot);
     }
 
     throw std::out_of_range{"Qubit id is not active"};
@@ -302,7 +322,7 @@ void InverseTableau::ReserveId() {
 
 void InverseTableau::AdvanceFreeSlot() noexcept {
     assert(num_free_slots_ != 0);
-    const auto num_words{WordCount(num_slots_)};
+    const auto num_words{RowStride(num_slots_)};
     const auto tombstones{Flags(kTombstoneFlags)};
     for (auto word{first_free_slot_ / kBitsPerWord}; word < num_words; ++word) {
         const auto free{tombstones[word]};
@@ -434,7 +454,7 @@ void InverseTableau::ReclaimPurificationSlots() noexcept {
     }
 
     const auto previous_free_slots{num_free_slots_};
-    const auto purification{Flags(kPurificationFlags).first(WordCount(num_slots_))};
+    const auto purification{Flags(kPurificationFlags).first(RowStride(num_slots_))};
     for (std::size_t word{0}; word < purification.size(); ++word) {
         auto slots{purification[word]};
         while (slots != 0) {
@@ -484,7 +504,7 @@ void InverseTableau::Discard(const QubitId id) {
 
 void InverseTableau::RemoveProductSlot(const QubitSize q, const BitWordSpan targets,
                                        const std::span<QubitSize> origins) noexcept {
-    const auto num_words{WordCount(num_slots_)};
+    const auto num_words{RowStride(num_slots_)};
     const auto used{targets.first(num_words)};
     const auto z_row{kPauliComponents * (PhysicalBasis(q, Basis::kComputational) * capacity_ + q)};
     std::copy_n(RowWords(z_row + 1).begin(), num_words, used.begin());
@@ -558,7 +578,7 @@ void InverseTableau::Contract() noexcept try {
     compacted.capacity_ = retained;
 
     compacted.words_ = std::make_unique<BitWord[]>(NumWords(retained));
-    std::vector<BitWord> targets(WordCount(num_slots_));
+    std::vector<BitWord> targets(RowStride(num_slots_));
     std::vector<QubitSize> origins(num_slots_);
     std::vector<QubitSize> relocation(num_slots_, kNoSlot);
     for (QubitSize q{0}; q < num_slots_; ++q) {
@@ -595,14 +615,15 @@ void InverseTableau::Contract() noexcept try {
     return;
 }
 
-void InverseTableau::CleanUp(const QubitSize pivot, const ConstBitWordSpan targets,
-                             const bool apply_s_dagger) noexcept {
+// Hardware POPCNT
+__attribute__((target_clones("popcnt", "default"))) void InverseTableau::CleanUpAndCollapse(
+    const QubitSize pivot, const ConstBitWordSpan targets, const bool apply_s_dagger,
+    const bool pivot_outcome) noexcept {
     for (std::size_t basis{0}; basis < kBasisCount; ++basis) {
         const auto signs{Flags(basis)};
         for (QubitSize generator_index{0}; generator_index < num_slots_; ++generator_index) {
-            const auto row{kPauliComponents * (basis * capacity_ + generator_index)};
-            PauliStringView gen{RowWords(row), RowWords(row + 1)};
-            const bool flip{gen.CleanUp(pivot, targets, apply_s_dagger)};
+            auto gen{PhysicalGenerator(generator_index, basis)};
+            const bool flip{gen.CleanUp(pivot, targets, apply_s_dagger, pivot_outcome)};
             FlipBit(signs, generator_index, flip);
         }
     }
@@ -612,63 +633,82 @@ void InverseTableau::Collapse(const QubitSize pivot, const bool p) noexcept {
     for (std::size_t basis{0}; basis < kBasisCount; ++basis) {
         const auto signs{Flags(basis)};
         for (QubitSize generator_index{0}; generator_index < num_slots_; ++generator_index) {
-            const auto row{kPauliComponents * (basis * capacity_ + generator_index)};
-            PauliStringView gen{RowWords(row), RowWords(row + 1)};
+            auto gen{PhysicalGenerator(generator_index, basis)};
+            const bool x{gen.GetX(pivot)};
+            const bool z{gen.GetZ(pivot)};
+            if (!x && !z) continue;
+            const bool flip{x && (p != z)};
             gen.SwapXZ(pivot);
-            const bool flip{gen.GetZ(pivot) && (p != gen.GetX(pivot))};
             FlipBit(signs, generator_index, flip);
         }
     }
 }
 
-bool InverseTableau::RandomMeasurement(const QubitSize q, const Basis b,
+bool InverseTableau::RandomMeasurement(const QubitSize q, const Basis b, const QubitSize pivot,
                                        std::optional<bool> postselected_outcome) {
-    const auto gen{Generator(q, b)};
-    QubitSize pivot{0};
-
-    for (QubitSize i{0}; i < num_slots_; ++i) {
-        if (gen.GetX(i)) {
-            pivot = i;
-            break;
-        }
-    }
-
-    const auto num_words{WordCount(num_slots_)};
+    const auto basis{PhysicalBasis(q, b)};
+    const auto gen{PhysicalGenerator(q, basis)};
+    const auto partner{PhysicalGenerator(q, basis ^ 1U)};
+    const bool isolated{gen.IsLocalTo(pivot, num_slots_) && partner.IsLocalTo(pivot, num_slots_)};
+    const auto num_words{isolated ? 0 : RowStride(num_slots_)};
     std::array<BitWord, kStackTargetWords> local_targets{};
     std::vector<BitWord> heap_targets(num_words > local_targets.size() ? num_words : 0);
     const BitWordSpan targets{heap_targets.empty() ? local_targets.data() : heap_targets.data(),
                               num_words};
-    const bool apply_s_dagger{gen.MeasurementTargets(pivot, targets)};
-    if (apply_s_dagger ||
-        std::any_of(targets.begin(), targets.end(), [](const auto word) { return word != 0; })) {
-        CleanUp(pivot, targets, apply_s_dagger);
-    }
+    const auto correction{isolated ? PauliStringView::MeasurementCorrection{gen.GetZ(pivot), false}
+                                   : gen.PrepareMeasurement(pivot, targets)};
 
     bool pivot_outcome{false};
-    if (postselected_outcome) {
-        pivot_outcome = postselected_outcome.value() != Sign(q, b);
+    if (postselected_outcome.has_value()) {
+        const bool sign_after_cleanup{Sign(q, b) != correction.flip_sign};
+        pivot_outcome = *postselected_outcome != sign_after_cleanup;
     } else {
         static thread_local Sfc64 engine;
         static thread_local Random<Sfc64::result_type> random;
         pivot_outcome = random(engine);
     }
 
-    Collapse(pivot, pivot_outcome);
+    if (isolated) {
+        for (std::size_t axis{0}; axis < kBasisCount; ++axis) {
+            auto row{PhysicalGenerator(q, axis)};
+            const bool flip{row.CleanUp(pivot, {}, correction.apply_s_dagger, pivot_outcome)};
+            FlipBit(Flags(axis), q, flip);
+        }
+    } else if (correction.apply_s_dagger ||
+               std::any_of(targets.begin(), targets.end(),
+                           [](const auto word) { return word != 0; })) {
+        CleanUpAndCollapse(pivot, targets, correction.apply_s_dagger, pivot_outcome);
+    } else {
+        Collapse(pivot, pivot_outcome);
+    }
+
     const auto outcome{Sign(q, b)};
     ReclaimPurificationSlots();
     return outcome;
 }
 
-bool InverseTableau::Measure(const QubitSize q, const Basis basis) {
+bool InverseTableau::Measure(const QubitSize q, const Basis basis,
+                             const std::optional<bool> postselected_outcome) {
+    const auto pivot{MeasurementPivot(q, basis)};
+    if (pivot == num_slots_) return Sign(q, basis);
+    return RandomMeasurement(q, basis, pivot, postselected_outcome);
+}
+
+QubitSize InverseTableau::MeasurementPivot(const QubitSize q, const Basis basis) const noexcept {
     assert(q < num_slots_);
-    return IsDeterministicMeasure(q, basis) ? Sign(q, basis) : RandomMeasurement(q, basis);
+    const auto row{kPauliComponents * (PhysicalBasis(q, basis) * capacity_ + q)};
+    const auto words{RowWords(row).first(RowStride(num_slots_))};
+    for (std::size_t i{0}; i < words.size(); ++i) {
+        if (words[i] != 0) {
+            return static_cast<QubitSize>(i * kBitsPerWord + std::countr_zero(words[i]));
+        }
+    }
+
+    return num_slots_;
 }
 
 bool InverseTableau::IsDeterministicMeasure(const QubitSize q, const Basis basis) const noexcept {
-    assert(q < num_slots_);
-    const auto row{kPauliComponents * (PhysicalBasis(q, basis) * capacity_ + q)};
-    const auto words{RowWords(row).first(WordCount(num_slots_))};
-    return std::none_of(words.begin(), words.end(), [](const auto word) { return word != 0; });
+    return MeasurementPivot(q, basis) == num_slots_;
 }
 
 bool InverseTableau::IsDeterministicMeasureZ(const QubitId id) const {
@@ -686,7 +726,7 @@ bool InverseTableau::RequiresPurification(const QubitSize q) const noexcept {
     BitWord any_second_x{0};
     BitWord any_y_x{0};
 
-    const auto num_words{WordCount(num_slots_)};
+    const auto num_words{RowStride(num_slots_)};
     for (std::size_t i{0}; i < num_words; ++i) {
         any_first_x |= first_x[i];
         any_second_x |= second_x[i];
@@ -719,16 +759,12 @@ bool InverseTableau::MeasureAndDiscardZ(const QubitId id) {
     return outcome;
 }
 
-bool InverseTableau::Postselect(const QubitSize q, const bool outcome, const Basis basis) {
-    return RandomMeasurement(q, basis, outcome);
-}
-
 bool InverseTableau::PostselectZ(const QubitId id, const bool outcome) {
-    return Postselect(ResolveQubit(id), outcome, Basis::kComputational);
+    return Measure(ResolveQubit(id), Basis::kComputational, outcome);
 }
 
 bool InverseTableau::PostselectX(const QubitId id, const bool outcome) {
-    return Postselect(ResolveQubit(id), outcome, Basis::kHadamard);
+    return Measure(ResolveQubit(id), Basis::kHadamard, outcome);
 }
 
 void InverseTableau::ApplyH(const QubitId id) {
@@ -738,18 +774,40 @@ void InverseTableau::ApplyH(const QubitId id) {
     FlipBit(Flags(kSwapFlags), q);
 }
 
+void InverseTableau::MultiplyRow(const QubitSize dst, const std::size_t dst_basis,
+                                 const QubitSize src, const std::size_t src_basis,
+                                 const PhaseExponent correction) noexcept {
+    const auto dst_signs{Flags(dst_basis)};
+    const bool src_sign{GetBit(Flags(src_basis), src)};
+
+    const auto stride{dst_signs.size()};
+    PhaseExponent exponent{0};
+    if (stride <= 3 && stride == RowStride(num_slots_)) {
+        const auto dst_index{dst_basis * capacity_ + dst};
+        const auto src_index{src_basis * capacity_ + src};
+        const BitWordSpan words{words_.get(), NumWords(capacity_)};
+        if (stride == 1) {
+            exponent = MultiplyPacked<1>(words, dst_index, src_index);
+        } else if (stride == 2) {
+            exponent = MultiplyPacked<2>(words, dst_index, src_index);
+        } else {
+            exponent = MultiplyPacked<3>(words, dst_index, src_index);
+        }
+
+    } else {
+        exponent = PhysicalGenerator(dst, dst_basis)
+                       .XorWithPhase(PhysicalGenerator(src, src_basis), num_slots_);
+    }
+    assert(correction >= 0 && correction < 4);
+    const auto phase{exponent + correction};
+    assert(phase % 2 == 0);
+    const bool negative_phase{(phase & 2) != 0};
+    FlipBit(dst_signs, dst, src_sign != negative_phase);
+}
+
 void InverseTableau::ApplyPhase(const QubitSize q, const PhaseExponent phase_rule) noexcept {
-    const auto computational{PhysicalBasis(q, Basis::kComputational)};
-    const auto hadamard{computational ^ 1U};
-    const auto computational_signs{Flags(computational)};
-    const auto hadamard_signs{Flags(hadamard)};
-    const bool computational_sign{GetBit(computational_signs, q)};
-    const bool hadamard_sign{GetBit(hadamard_signs, q)};
-    const auto exponent{
-        PhysicalGenerator(q, hadamard)
-            .XorWithPhase(PhysicalGenerator(q, computational), num_slots_),
-    };
-    SetBit(hadamard_signs, q, Phase(exponent, hadamard_sign, computational_sign, phase_rule));
+    const auto z{PhysicalBasis(q, Basis::kComputational)};
+    MultiplyRow(q, z ^ 1U, q, z, phase_rule);
 }
 
 void InverseTableau::ApplyS(const QubitId id) { ApplyPhase(ResolveQubit(id), 3); }
@@ -787,34 +845,14 @@ void InverseTableau::ApplyY(const QubitId id) {
 }
 
 void InverseTableau::ApplyCx(const QubitId control, const QubitId target) {
-    const auto c{ResolveQubit(control)};
-    const auto t{ResolveQubit(target)};
+    const auto [c, t]{ResolveQubits(control, target)};
     assert(c < num_slots_);
     assert(t < num_slots_);
 
-    const auto c_computational{PhysicalBasis(c, Basis::kComputational)};
-    const auto t_computational{PhysicalBasis(t, Basis::kComputational)};
-    const auto c_hadamard{c_computational ^ 1U};
-    const auto t_hadamard{t_computational ^ 1U};
-    const auto c_hadamard_signs{Flags(c_hadamard)};
-    const auto t_hadamard_signs{Flags(t_hadamard)};
-    const bool c_hadamard_sign{GetBit(c_hadamard_signs, c)};
-    const bool t_hadamard_sign{GetBit(t_hadamard_signs, t)};
-    const auto hadamard_phase{
-        PhysicalGenerator(c, c_hadamard).XorWithPhase(PhysicalGenerator(t, t_hadamard), num_slots_),
-    };
-    SetBit(c_hadamard_signs, c, Phase(hadamard_phase, c_hadamard_sign, t_hadamard_sign, 0));
-
-    const auto c_computational_signs{Flags(c_computational)};
-    const auto t_computational_signs{Flags(t_computational)};
-    const bool c_computational_sign{GetBit(c_computational_signs, c)};
-    const bool t_computational_sign{GetBit(t_computational_signs, t)};
-    const auto computational_phase{
-        PhysicalGenerator(t, t_computational)
-            .XorWithPhase(PhysicalGenerator(c, c_computational), num_slots_),
-    };
-    SetBit(t_computational_signs, t,
-           Phase(computational_phase, t_computational_sign, c_computational_sign, 0));
+    const auto control_z{PhysicalBasis(c, Basis::kComputational)};
+    const auto target_z{PhysicalBasis(t, Basis::kComputational)};
+    MultiplyRow(c, control_z ^ 1U, t, target_z ^ 1U, 0);
+    MultiplyRow(t, target_z, c, control_z, 0);
 }
 
 void InverseTableau::ApplyCz(const QubitId c, const QubitId t) {
