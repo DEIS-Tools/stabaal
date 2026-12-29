@@ -45,7 +45,7 @@ PhaseExponent XorPauliWords(const BitWordSpan xs, const BitWordSpan zs,
         zs[i] = new_z;
     }
 
-    return (exponent + PhaseExponent{2} * std::popcount(negative_phases)) & 3;
+    return ReducePhase(exponent + PhaseExponent{2} * std::popcount(negative_phases));
 }
 
 }  // namespace
@@ -146,6 +146,12 @@ BitWordSpan PauliStringView::ZWords() const noexcept { return {zs_, num_words_};
 bool PauliStringView::AnyX(const QubitSize num_qubits) const noexcept {
     const auto words{XWords().first(WordCount(num_qubits))};
     return std::any_of(words.begin(), words.end(), [](const auto word) { return word != 0; });
+}
+
+bool PauliStringView::IsIdentityAt(const QubitSize index) const noexcept {
+    const auto word{index / kBitsPerWord};
+    const auto present{XWords()[word] | ZWords()[word]};
+    return ((present >> (index % kBitsPerWord)) & 1U) == 0;
 }
 
 bool PauliStringView::GetX(const QubitSize index) const noexcept { return GetBit(XWords(), index); }

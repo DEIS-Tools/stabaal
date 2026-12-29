@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <cstddef>
 #include <cstdint>
@@ -7,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "stabaal/detail/qubit_ids.hpp"
 #include "stabaal/simulator.hpp"
 #include "stabaal/types.hpp"
 
@@ -159,6 +161,8 @@ TEST_CASE("New qubits return IDs that survive growth", "[simulator][ids]") {
 }
 
 TEST_CASE("Append-only simulators allocate no id arrays", "[simulator][ids][memory]") {
+    // Keep the original 64-bit simulator footprint, including the compression setting.
+    STATIC_REQUIRE(sizeof(stabaal::Simulator<>) <= 56);
     for (const auto n : {QubitSize{0}, QubitSize{1}, QubitSize{64}, QubitSize{129}}) {
         stabaal::Simulator<> sim{n};
         stabaal::detail::InverseTableau backend{n};
@@ -174,6 +178,39 @@ TEST_CASE("Append-only simulators allocate no id arrays", "[simulator][ids][memo
         copy = sim;
         CHECK(copy.MemoryUsage() == copied_backend.MemoryUsage() + object_overhead);
     }
+}
+
+TEST_CASE("The last live version retires an ID instead of wrapping to zero",
+          "[simulator][ids][discard]") {
+    using stabaal::detail::QubitIds;
+    constexpr auto last{std::numeric_limits<std::uint32_t>::max() - 1};
+    constexpr std::array<stabaal::BitWord, 1> empty{};
+    std::array<stabaal::BitWord, 1> tombstones{};
+    const QubitIds::Slots slots{3, tombstones, empty};
+    QubitIds ids{last - 2};
+    SECTION("All IDs share the last version after an empty reset") {
+        REQUIRE(ids.ResetIfPossible());
+        CHECK(ids.MemoryUsage() == 0);
+    }
+    SECTION("One ID reaches the last version through slot reuse") {
+        REQUIRE(ids.Release(QubitId{last - 2} << 32U, slots) == 0);
+        tombstones[0] = 1;
+        ids.PrepareAdd(slots, slots.count, true);
+        REQUIRE(ids.Acquire(0, true) == (QubitId{last} << 32U));
+        tombstones[0] = 0;
+    }
+    const QubitId old{QubitId{last} << 32U};
+    REQUIRE(ids.Resolve(old, slots) == 0);
+    REQUIRE(ids.Release(old, slots) == 0);
+    tombstones[0] = 1;
+    ids.PrepareAdd(slots, slots.count, true);
+    const auto fresh{ids.Acquire(0, true)};
+    tombstones[0] = 0;
+    CHECK(fresh != 0);
+    CHECK(ids.Resolve(fresh, slots) == 0);
+    CHECK_THROWS_AS(ids.Resolve(0, slots), std::out_of_range);
+    CHECK_THROWS_AS(ids.Resolve(old, slots), std::out_of_range);
+    CHECK_FALSE(ids.ResetIfPossible());
 }
 
 TEST_CASE("Reusing a middle storage slot gives a fresh id for every operation",

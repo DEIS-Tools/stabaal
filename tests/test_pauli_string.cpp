@@ -86,6 +86,7 @@ TEST_CASE("PauliStringView products agree with single-qubit Pauli multiplication
         CHECK(exponent == phase);
         CHECK(a.AnyX(n) == any_x);
         for (QubitSize q{0}; q < n; ++q) {
+            CHECK(a.IsIdentityAt(q) == (expected[q] == 0));
             CHECK(a.GetX(q) == ((expected[q] & 1U) != 0));
             CHECK(a.GetZ(q) == ((expected[q] & 2U) != 0));
         }

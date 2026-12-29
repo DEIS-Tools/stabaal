@@ -61,7 +61,7 @@ struct PhaseSum {
      * Sum the phase contributions across all bit positions.
      * @return Exponent p in [0, 3] for the accumulated phase factor i^p.
      */
-    [[nodiscard]] PhaseExponent Value() const noexcept {
+    [[nodiscard]] unsigned Value() const noexcept {
         const auto ones{low};
         const auto twos{high};
         PhaseExponent count{0};
@@ -71,7 +71,7 @@ struct PhaseSum {
             signs ^= twos[i];
         }
 
-        return (count + PhaseExponent{2} * std::popcount(signs)) & 3;
+        return ReducePhase(count + PhaseExponent{2} * std::popcount(signs));
     }
 };
 
@@ -172,8 +172,10 @@ bool CanUse(const std::size_t words) noexcept {
         Store(xs, last, tail_x ^ (tail_targets & mask));
 
         const auto value{phase.Value()};
-        const bool flip{UpdatePivot(xs, zs, pivot, x, z, (value & 1U) != 0, (value & 2U) != 0,
-                                    apply_s_dagger, pivot_outcome)};
+        const bool parity{(value & 1U) != 0};
+        const bool negative{(value & 2U) != 0};
+        const bool flip =
+            UpdatePivot(xs, zs, pivot, x, z, parity, negative, apply_s_dagger, pivot_outcome);
         FlipBit(signs, q, flip);
     }
 }

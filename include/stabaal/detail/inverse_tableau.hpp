@@ -7,9 +7,11 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 
 #include "pauli_string_view.hpp"
+#include "qubit_ids.hpp"
 #include "stabaal/types.hpp"
 
 namespace stabaal::detail {
@@ -26,14 +28,16 @@ class InverseTableau {
     struct GateInformation {
         std::string name;
         std::string description;
-        u_int8_t arity;
+        std::uint8_t arity;
     };
 
     /**
      * Create a tableau with num_qubits qubits initialized to |0>^num_qubits.
      * @param num_qubits Number of qubits.
+     * @param compression_level Disabled (0), pairwise CX (1), or exact elimination (2).
+     * @throws std::invalid_argument If the compression level is outside [0, 2].
      */
-    explicit InverseTableau(QubitSize num_qubits);
+    explicit InverseTableau(QubitSize num_qubits, int compression_level = 0);
 
     /**
      * Copy the state into independent storage.
@@ -115,7 +119,7 @@ class InverseTableau {
     bool MeasureAndDiscardZ(QubitId id);
 
     /**
-     * Checks wether measuring qubit q in the X basis will be a deterministic measurement
+     * Check whether measuring q in the X basis is deterministic.
      * @param id Qubit id.
      * @return The outcome: true if the measurement will be deterministic, false otherwise
      * @throws std::out_of_range If id is not active.
@@ -123,7 +127,7 @@ class InverseTableau {
     [[nodiscard]] bool IsDeterministicMeasureX(QubitId id) const;
 
     /**
-     * Checks wether measuring qubit q in the Z basis will be a deterministic measurement
+     * Check whether measuring q in the Z basis is deterministic.
      * @param id Stable qubit id.
      * @return The outcome: true if the measurement will be deterministic, false otherwise
      * @throws std::out_of_range If id is not active.
@@ -165,7 +169,7 @@ class InverseTableau {
     void ApplySdg(QubitId id);
 
     /**
-     * Apply an √X gate to qubit q.
+     * Apply a √X gate to qubit q.
      * @param id Qubit id.
      */
     void ApplySx(QubitId id);
@@ -203,17 +207,17 @@ class InverseTableau {
 
     /**
      * Apply a controlled Z gate with control c and target t.
-     * @param c Control qubit id.
-     * @param t Target qubit id.
+     * @param control Control qubit id.
+     * @param target Target qubit id.
      */
-    void ApplyCz(QubitId c, QubitId t);
+    void ApplyCz(QubitId control, QubitId target);
 
     /**
      * Apply a controlled Y gate with control c and target t.
-     * @param c Control qubit id.
-     * @param t Target qubit id.
+     * @param control Control qubit id.
+     * @param target Target qubit id.
      */
-    void ApplyCy(QubitId c, QubitId t);
+    void ApplyCy(QubitId control, QubitId target);
 
     /**
      * Print stored generators: [a] active, [p] purification, [†] tombstone.
@@ -258,70 +262,27 @@ class InverseTableau {
     [[nodiscard]] static std::array<BinaryGateFunction, 3> SupportedBinaryGates();
 
    private:
-    std::unique_ptr<BitWord[]> words_;
+    /** Empty storage for growth and contraction. */
+    InverseTableau() noexcept = default;
 
-    /**
-     * Number of active qubits.
-     */
-    QubitSize num_qubits_;
+    enum class CompressionLevel : std::uint8_t { kDisabled = 0, kPairwise = 1, kExact = 2 };
 
-    /** Stored slots, including tombstones and purification slots. */
-    QubitSize num_slots_;
-
-    /**
-     * Number of qubits the tableau can currently hold.
-     */
-    QubitSize capacity_;
-
-    /**
-     * Sentinel value indicating that there is no free slots that can be reused.
-     */
     static constexpr QubitSize kNoSlot{std::numeric_limits<QubitSize>::max()};
 
-    /**
-     * First free slot that can be reused.
-     */
+    std::unique_ptr<BitWord[]> words_;
+    QubitSize num_qubits_{0};  // Active qubits visible to the caller.
+    QubitSize num_slots_{0};   // Active, hidden and reusable slots.
+    QubitSize capacity_{0};    // Allocated slots, including room for growth.
     QubitSize first_free_slot_{kNoSlot};
-
-    /**
-     * Number of free slots that can be reused.
-     */
     QubitSize num_free_slots_{0};
+    CompressionLevel compression_level_{CompressionLevel::kDisabled};
+    QubitIds ids_;
 
-    /**
-     * Number of logical ID's created.
-     */
-    QubitSize num_ids_{0};
+    /** Supply the current slot flags to the ID manager without storing aliases. */
+    [[nodiscard]] QubitIds::Slots IdSlots() const noexcept;
 
-    /**
-     * Number of ID's that fit in the mapping.
-     */
-    QubitSize id_map_capacity_{0};
-
-    /**
-     * First ID that is free to use.
-     */
-    QubitSize first_free_id_{kNoSlot};
-
-    /**
-     * ID versions and physical slot mapping when needed.
-     */
-    std::unique_ptr<std::uint32_t[]> id_mappings_;
-
-    /**
-     * Highest ID version issued, and remembered even after the last qubit is discarded.
-     */
-    std::uint64_t highest_id_version_{0};
-
-    /**
-     * Whether every physical slot is live and its index is also its qubit ID.
-     */
+    /** Whether every physical slot is live and its index is also its qubit ID. */
     [[nodiscard]] bool HasDirectIds() const noexcept;
-
-    /**
-     * Whether an in-range physical slot is neither discarded nor hidden for purification.
-     */
-    [[nodiscard]] bool IsActiveSlot(QubitSize slot) const noexcept;
 
     /**
      * Validate a qubit ID and find its physical tableau slot.
@@ -340,56 +301,11 @@ class InverseTableau {
                                                                 QubitId target) const;
 
     /**
-     * Resolve an ID with full version, mapping, and liveness checks.
-     * @throws std::out_of_range If the ID is not active.
-     */
-    [[nodiscard]] QubitSize ResolveSlot(QubitId id) const;
-
-    /**
      * Check whether a discarded qubit must be retained for purification.
      * @param q Physical tableau slot.
      * @return True if X, Y, and Z measurements are all nondeterministic.
      */
     [[nodiscard]] bool RequiresPurification(QubitSize q) const noexcept;
-
-    /**
-     * Read an ID slot's version.
-     * @param id_slot Logical ID slot.
-     * @return Current version for the ID slot.
-     */
-    [[nodiscard]] std::uint32_t Version(QubitSize id_slot) const noexcept;
-
-    /**
-     * Access an ID slot's stored version for modification.
-     * @param id_slot Logical ID slot.
-     * @return Reference to the ID slot's version.
-     * @pre Version storage has been allocated.
-     */
-    [[nodiscard]] std::uint32_t& Version(QubitSize id_slot) noexcept;
-
-    /**
-     * Read an ID entry's physical slot or next free ID entry.
-     * @param id_slot Logical ID slot.
-     * @return Physical slot if live, or the next free ID slot if dead.
-     */
-    [[nodiscard]] QubitSize IdIndex(QubitSize id_slot) const noexcept;
-
-    /**
-     * Access an ID entry's index for modification.
-     * @param id_slot Logical ID slot.
-     * @return Reference to the physical slot or next free ID slot.
-     */
-    [[nodiscard]] QubitSize& IdIndex(QubitSize id_slot) noexcept;
-
-    /**
-     * Create the mapping from logical ID slots to physical slots.
-     */
-    void MapIds();
-
-    /**
-     * Ensure the ID mapping has room for another entry.
-     */
-    void ReserveId();
 
     /**
      * Find the next reusable physical slot and update the cached index.
@@ -418,6 +334,27 @@ class InverseTableau {
      * Reclaim hidden slots that became product qubits after measurement.
      */
     void ReclaimPurificationSlots() noexcept;
+
+    /** Compress hidden qubits after a discard or, with no new slot, after measurement. */
+    void CompressPurification(QubitSize new_slot = kNoSlot) noexcept;
+
+    /** Eliminate weight-two stabilizers. On discard the new slot comes last. */
+    void CompressPairs(std::span<QubitSize> hidden, bool after_discard);
+
+    /** Eliminate all stabilizers supported entirely on hidden qubits. */
+    void CompressExactly(std::span<QubitSize> hidden);
+
+    /** Packed X component of the inverse generator for a logical basis. */
+    [[nodiscard]] ConstBitWordSpan GeneratorX(QubitSize q, Basis basis) const noexcept;
+
+    /** Rotate a nonidentity Pauli on a physical slot into the Z basis. */
+    void RotateToZ(QubitSize q, bool x, bool z) noexcept;
+
+    /** Apply gates to already resolved physical slots, including hidden qubits. */
+    void ApplyHSlot(QubitSize q) noexcept;
+    void ApplySSlot(QubitSize q) noexcept;
+    void ApplySdgSlot(QubitSize q) noexcept;
+    void ApplyCxSlots(QubitSize control, QubitSize target) noexcept;
 
     /**
      * Replace the destination generator with i^correction times dst * src.
@@ -544,7 +481,7 @@ class InverseTableau {
     bool Measure(QubitSize q, Basis basis, std::optional<bool> postselected_outcome = std::nullopt);
 
     /**
-     * Checks wether measuring in the selected basis will be a deterministic measurement
+     * Check whether measuring in the selected basis is deterministic.
      * @param q Qubit index.
      * @param basis the basis to measure in.
      * @return the outcome: true if the measurement will be deterministic, false otherwise
@@ -569,9 +506,9 @@ class InverseTableau {
     /**
      * Collapse when there are no cleanup gates.
      * @param pivot Position selected during cleanup.
-     * @param p Pivot outcome for the collapse.
+     * @param pivot_outcome Pivot outcome for the collapse.
      */
-    void Collapse(QubitSize pivot, bool p) noexcept;
+    void Collapse(QubitSize pivot, bool pivot_outcome) noexcept;
 
     /**
      * Clean up and collapse the tableau for a nondeterministic measurement.

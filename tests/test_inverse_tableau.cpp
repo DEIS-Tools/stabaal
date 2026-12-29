@@ -14,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -335,6 +336,52 @@ TEST_CASE("Sx cancels H Sdg H on an entangled qubit across word boundaries",
     sim.H(c);
     CHECK(sim.MeasureZ(c) == negative);
     CHECK(sim.MeasureZ(t) == flipped);
+}
+
+TEST_CASE("Composite gates use live IDs after reuse and compaction",
+          "[simulator][ids][Sx][Cz][Cy]") {
+    const bool compact{GENERATE(false, true)};
+    Simulator<> sim{6};
+    sim.Discard(1);
+    if (compact) {
+        sim.Discard(2);
+        sim.Discard(3);  // Moves qubit 5 to a different physical slot.
+    }
+    const auto fresh{sim.Add()};
+    const auto snapshot = [](const Simulator<>& state) {
+        CoutCapture output;
+        state.Print();
+        return output.ss.str();
+    };
+
+    sim.H(5);
+    sim.Cx(5, fresh);
+    auto expected{sim};
+    sim.Sx(fresh);
+    expected.H(fresh);
+    expected.S(fresh);
+    expected.H(fresh);
+    CHECK(snapshot(sim) == snapshot(expected));
+
+    sim.Cz(fresh, 5);
+    expected.H(5);
+    expected.Cx(fresh, 5);
+    expected.H(5);
+    CHECK(snapshot(sim) == snapshot(expected));
+
+    sim.Cy(5, fresh);
+    expected.Sdg(fresh);
+    expected.Cx(5, fresh);
+    expected.S(fresh);
+    CHECK(snapshot(sim) == snapshot(expected));
+
+    // Both operands must be validated before the target's basis changes.
+    CHECK_THROWS_AS(sim.Sx(1), std::out_of_range);
+    CHECK_THROWS_AS(sim.Cz(1, fresh), std::out_of_range);
+    CHECK_THROWS_AS(sim.Cz(5, 1), std::out_of_range);
+    CHECK_THROWS_AS(sim.Cy(1, 5), std::out_of_range);
+    CHECK_THROWS_AS(sim.Cy(fresh, 1), std::out_of_range);
+    CHECK(snapshot(sim) == snapshot(expected));
 }
 
 TEST_CASE("Identity preserves an entangled state and its phase", "[simulator][I]") {
@@ -990,6 +1037,123 @@ TEST_CASE("Mixed entanglement reduction handles hidden slots across multiple wor
     CHECK_FALSE(sim.IsDeterministicMeasureZ(1));
 }
 
+// Count hidden slots before any Add or measurement could change the tableau.
+// Print emits one X and one Z generator for each slot.
+std::size_t HiddenSlots(const auto& sim) {
+    CoutCapture capture;
+    sim.Print();
+    const auto output{capture.ss.view()};
+    std::size_t rows{0};
+    for (auto pos{output.find("[p]")}; pos != std::string_view::npos;
+         pos = output.find("[p]", pos + 1)) {
+        ++rows;
+    }
+    return rows / 2;
+}
+
+TEST_CASE("Purification compression is disabled by default and validates the level",
+          "[simulator][compression]") {
+    CHECK_THROWS_AS((Simulator<>{1, -1}), std::invalid_argument);
+    CHECK_THROWS_AS((InverseTableau{0, 3}), std::invalid_argument);
+    CHECK_THROWS_AS((Simulator<>{1, 256}), std::invalid_argument);
+    Simulator<> sim{3};
+    sim.H(0);
+    sim.Cx(0, 1);
+    sim.Cx(0, 2);
+    sim.Discard(1);
+    sim.Discard(2);
+    CHECK(HiddenSlots(sim) == 2);
+}
+
+TEST_CASE("GHZ purification compresses eagerly in every local Pauli basis",
+          "[simulator][compression][discard]") {
+    const auto level{GENERATE(0, 1, 2)};
+    const auto first{GENERATE(0, 1, 2)};
+    const auto second{GENERATE(0, 1, 2)};
+    Simulator<> sim{3, level};
+    sim.H(0);
+    sim.Cx(0, 1);
+    sim.Cx(0, 2);
+    sim.X(2);  // Negative stabilizer, so the reclaimed slot may need a sign flip.
+    const auto rotate = [&](QubitId q, int axis) {
+        if (axis != 0) sim.H(q);
+        if (axis == 2) sim.S(q);
+    };
+    rotate(1, first);
+    rotate(2, second);
+    sim.Discard(2);
+    CHECK(HiddenSlots(sim) == 1);
+    sim.Discard(1);
+    CHECK(HiddenSlots(sim) == (level == 0 ? 2 : 1));
+    const auto added{sim.Add()};
+    CHECK(sim.IsDeterministicMeasureZ(added));
+    CHECK_FALSE(sim.MeasureZ(added));
+    CHECK_FALSE(sim.IsDeterministicMeasureZ(0));
+    CHECK_FALSE(sim.IsDeterministicMeasureX(0));
+    CHECK_THROWS_AS(sim.H(1), std::out_of_range);
+    CHECK_THROWS_AS(sim.H(2), std::out_of_range);
+    sim.MeasureZ(0);
+    CHECK(HiddenSlots(sim) == 0);
+}
+
+TEST_CASE("Only exact compression removes a higher-weight parity stabilizer",
+          "[simulator][compression][discard][copy]") {
+    const auto level{GENERATE(0, 1, 2)};
+    const auto n{GENERATE(2U, 65U)};
+    Simulator<> sim{2 * n + 1, level};
+    // Hide n independent bits and their parity, keeping one active copy of each bit.
+    for (QubitId q{0}; q < n; ++q) {
+        sim.H(q);
+        sim.Cx(q, n);
+        sim.Cx(q, n + 1 + q);
+        if (q % 3 != 0) sim.H(q);
+        if (q % 3 == 2) sim.S(q);
+        sim.Discard(q);
+    }
+    REQUIRE(HiddenSlots(sim) == n);
+    sim.H(n);
+    sim.S(n);
+    auto copy{sim};
+    Simulator<> assigned{2 * n + 1};
+    assigned = copy;
+    auto moved{std::move(assigned)};
+    moved.Discard(n);
+    CHECK(HiddenSlots(moved) == (level == 2 ? n : n + 1));
+    CHECK(sim.NumQubits() == n + 1);
+    for (QubitId q{n + 1}; q <= 2 * n; ++q) {
+        CHECK_FALSE(moved.IsDeterministicMeasureZ(q));
+        CHECK_FALSE(moved.IsDeterministicMeasureX(q));
+    }
+}
+
+TEST_CASE("Measurement and postselection can create new hidden parity stabilizers",
+          "[simulator][compression][measurement]") {
+    const auto level{GENERATE(0, 1, 2)};
+    const auto n{GENERATE(2U, 3U)};
+    const auto postselect{GENERATE(false, true)};
+    // Keep an extra, unrelated Bell pair so even the two-body parity case
+    // needs a search among more than two hidden slots.
+    const auto pairs{n + 1};
+    Simulator<> sim{2 * pairs, level};
+    for (QubitId q{0}; q < pairs; ++q) {
+        sim.H(q);
+        sim.Cx(q, pairs + q);
+        sim.Discard(pairs + q);
+        if (q != 0 && q < n) sim.Cx(q, 0);
+    }
+    REQUIRE(HiddenSlots(sim) == pairs);
+    const auto result{postselect ? sim.PostselectZ(0, true) : sim.MeasureZ(0)};
+    const bool compressible{level == 2 || (level == 1 && n == 2)};
+    CHECK(HiddenSlots(sim) == (compressible ? pairs - 1 : pairs));
+    CHECK(sim.IsDeterministicMeasureZ(0));
+    CHECK(sim.MeasureZ(0) == result);
+    for (QubitId q{1}; q < pairs; ++q) {
+        CHECK_FALSE(sim.IsDeterministicMeasureZ(q));
+        sim.MeasureZ(q);
+    }
+    CHECK(HiddenSlots(sim) == 0);
+}
+
 struct ActiveReferenceQubit {
     QubitId id;
     QubitSize reference_index;
@@ -998,8 +1162,10 @@ struct ActiveReferenceQubit {
 // Compare every Pauli expectation, which completely specifies the active reduced density matrix.
 // The reference never resets or reuses discarded slots; tracing them out means ignoring them.
 void CheckReducedState(const InverseTableau& tableau, const StateVector& reference,
-                       const std::vector<ActiveReferenceQubit>& active) {
+                       const std::vector<ActiveReferenceQubit>& active,
+                       bool check_minimum = false) {
     REQUIRE(tableau.NumQubits() == active.size());
+    std::size_t stabilizers{1};  // Identity.
     const auto pauli_count{std::size_t{1} << (2 * active.size())};
     for (std::size_t pauli{1}; pauli < pauli_count; ++pauli) {
         auto measured{tableau};
@@ -1026,14 +1192,21 @@ void CheckReducedState(const InverseTableau& tableau, const StateVector& referen
         CAPTURE(pauli, expectation);
         REQUIRE(measured.IsDeterministicMeasureZ(active[target].id) == deterministic);
         if (deterministic) {
+            ++stabilizers;
             CHECK(std::abs(std::abs(expectation) - 1) < 1e-9);
             CHECK(measured.MeasureZ(active[target].id) == (expectation < 0));
         }
+    }
+    if (check_minimum) {
+        // A stabilizer state with 2^k deterministic Paulis has rank 2^(n-k).
+        REQUIRE(std::has_single_bit(stabilizers));
+        CHECK(HiddenSlots(tableau) == active.size() - std::countr_zero(stabilizers));
     }
 }
 
 TEST_CASE("Exact mixed states agree with state-vector partial traces during id reuse",
           "[inverse_tableau][discard][mixed][reference]") {
+    const auto level{GENERATE(0, 1, 2)};
     std::mt19937 choices{71421};
     constexpr std::array<InverseTableau::UnaryGateFunction, 7> unary{
         &InverseTableau::ApplyH, &InverseTableau::ApplyX, &InverseTableau::ApplyS,
@@ -1042,7 +1215,7 @@ TEST_CASE("Exact mixed states agree with state-vector partial traces during id r
     constexpr std::array<InverseTableau::BinaryGateFunction, 3> binary{
         &InverseTableau::ApplyCx, &InverseTableau::ApplyCz, &InverseTableau::ApplyCy};
     for (unsigned trial{0}; trial < 24; ++trial) {
-        InverseTableau tableau{3};
+        InverseTableau tableau{3, level};
         StateVector reference{3};
         QubitSize reference_size{3};
         std::vector<ActiveReferenceQubit> active{{0, 0}, {1, 1}, {2, 2}};
@@ -1081,7 +1254,7 @@ TEST_CASE("Exact mixed states agree with state-vector partial traces during id r
                     reference.Apply(static_cast<std::uint8_t>(gate), ref, 0);
                 }
             }
-            CheckReducedState(tableau, reference, active);
+            CheckReducedState(tableau, reference, active, level == 2);
         }
     }
 }
@@ -1132,9 +1305,10 @@ TEST_CASE("Geometric contraction preserves dense inverse frames and stable IDs",
 
 TEST_CASE("Hidden purification agrees with exact partial traces",
           "[inverse_tableau][discard][mixed][contract][reference]") {
+    const auto level{GENERATE(0, 1, 2)};
     std::mt19937 choices{28314};
     for (unsigned trial{0}; trial < 24; ++trial) {
-        InverseTableau tableau{7};
+        InverseTableau tableau{7, level};
         StateVector reference{7};
         std::vector<ActiveReferenceQubit> active{{0, 0}, {1, 1}, {2, 2}, {3, 3},
                                                  {4, 4}, {5, 5}, {6, 6}};
@@ -1164,26 +1338,27 @@ TEST_CASE("Hidden purification agrees with exact partial traces",
             CHECK_THROWS_AS(tableau.ApplyH(id), std::out_of_range);
         }
         CAPTURE(trial);
-        CheckReducedState(tableau, reference, active);
+        CheckReducedState(tableau, reference, active, level == 2);
         // Verify the reduced state remains exact as active gates change it.
         for (unsigned step{0}; step < 10; ++step) {
             tableau.ApplyH(active[0].id);
             reference.Apply(0, active[0].reference_index, 0);
             tableau.ApplyCx(active[0].id, active[1].id);
             reference.Apply(7, active[0].reference_index, active[1].reference_index);
-            CheckReducedState(tableau, reference, active);
+            CheckReducedState(tableau, reference, active, level == 2);
         }
         const auto outcome{tableau.MeasureX(active[0].id)};
         reference.Apply(0, active[0].reference_index, 0);
         reference.MeasureZ(active[0].reference_index, outcome);
         reference.Apply(0, active[0].reference_index, 0);
-        CheckReducedState(tableau, reference, active);
+        CheckReducedState(tableau, reference, active, level == 2);
     }
 }
 
 TEST_CASE("Repeated entangled discard preserves exact mixed states",
           "[simulator][discard][mixed][contract][memory]") {
-    Simulator<> sim{2};
+    const auto level{GENERATE(0, 1, 2)};
+    Simulator<> sim{2, level};
     QubitId first{0};
     QubitId second{1};
     std::size_t largest{sim.MemoryUsage()};
@@ -1205,7 +1380,12 @@ TEST_CASE("Repeated entangled discard preserves exact mixed states",
         CHECK(sim.IsDeterministicMeasureZ(second));
         largest = std::max(largest, sim.MemoryUsage());
     }
-    CHECK(largest > 4096);
+    if (level == 0) {
+        CHECK(largest > 4096);
+    } else {
+        CHECK(HiddenSlots(sim) == 1);
+        CHECK(largest < 4096);
+    }
 }
 
 TEST_CASE("Contraction triggers geometrically and preserves high-valued live IDs",
@@ -1238,7 +1418,8 @@ TEST_CASE("Contraction triggers geometrically and preserves high-valued live IDs
 
 TEST_CASE("Hidden purification preserves independent mixed qubits across word boundaries",
           "[simulator][discard][mixed][contract]") {
-    Simulator<> sim{129};
+    const auto level{GENERATE(0, 1, 2)};
+    Simulator<> sim{129, level};
     for (QubitId q{0}; q < 64; ++q) {
         sim.H(q);
         sim.Cx(q, q + 64);
@@ -1247,7 +1428,12 @@ TEST_CASE("Hidden purification preserves independent mixed qubits across word bo
     for (QubitId q{64}; q < 129; ++q) sim.Discard(q);
     for (QubitId q{0}; q < 48; ++q) sim.Discard(q);
     CHECK(sim.NumQubits() == 16);
-    CHECK(sim.MemoryUsage() == initial);
+    if (level == 0) {
+        CHECK(sim.MemoryUsage() == initial);
+    } else {
+        CHECK(HiddenSlots(sim) == 16);
+        CHECK(sim.MemoryUsage() < initial);
+    }
     for (QubitId q{48}; q < 64; ++q) {
         sim.H(q);
         sim.S(q);

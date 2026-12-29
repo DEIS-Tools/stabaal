@@ -56,6 +56,15 @@ class Simulator {
     explicit Simulator(QubitSize num_qubits) : backend_(num_qubits) {}
 
     /**
+     * Select a purification compression level for backends that support it.
+     * Inverse tableau levels are 0 (disabled, default), 1 (pairwise CX), and
+     * 2 (exact Gaussian elimination)
+     */
+    explicit Simulator(QubitSize num_qubits, int compression_level)
+        requires std::constructible_from<Backend, QubitSize, int>
+        : backend_(num_qubits, compression_level) {}
+
+    /**
      * Return the number of active qubits.
      * @return Number of active qubits.
      */

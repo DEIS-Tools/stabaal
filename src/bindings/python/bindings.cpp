@@ -13,11 +13,14 @@ using InverseSim = stabaal::Simulator<>;
 PYBIND11_MODULE(stabaal, m) {
     m.doc() = "Dynamic Stabilizer Circuit Simulation";
 
+    constexpr auto constructor_doc =
+        "Initialize all qubits to |0>. Purification compression levels are 0 (disabled, "
+        "default), 1 (pairwise CX), and 2 (exact Gaussian elimination).";
     auto inverse =
         py::class_<InverseSim>(m, "InverseTableau",
                                "Stabilizer simulator using an inverse tableau backend.")
-            .def(py::init<stabaal::QubitSize>(), py::arg("num_qubits"),
-                 "Create a simulator with all qubits initialized to |0>.")
+            .def(py::init<stabaal::QubitSize, int>(), py::arg("num_qubits"),
+                 py::arg("compression_level") = 0, constructor_doc)
             .def("add", &InverseSim::Add, "Allocate a qubit initialized to |0> and return its id.")
             .def("num_qubits", &InverseSim::NumQubits, "Return the number of active qubits.")
             .def("discard", &InverseSim::Discard, py::arg("q"), "Discard qubit q.")
@@ -67,14 +70,20 @@ PYBIND11_MODULE(stabaal, m) {
                  "Return the simulator's memory usage in bytes.");
 
     m.def(
-        "Simulator", [](stabaal::QubitSize num_qubits) { return InverseSim(num_qubits); },
-        py::arg("num_qubits"), "Create a simulator using the default inverse tableau backend.");
+        "Simulator",
+        [](stabaal::QubitSize num_qubits, int compression_level) {
+            return InverseSim(num_qubits, compression_level);
+        },
+        py::arg("num_qubits"), py::arg("compression_level") = 0, constructor_doc);
 
     m.def(
         "Simulator",
-        [](stabaal::QubitSize num_qubits, const py::object& backend) {
-            return backend(num_qubits);
+        [](stabaal::QubitSize num_qubits, const py::object& backend, int compression_level) {
+            if (compression_level == 0) return backend(num_qubits);
+            return backend(num_qubits, py::arg("compression_level") = compression_level);
         },
         py::arg("num_qubits"), py::arg_v("backend", inverse, "InverseTableau"),
-        "Create a simulator using the selected backend constructor. Defaults to InverseTableau.");
+        py::arg("compression_level") = 0,
+        "Create a simulator using the selected backend. Only nonzero compression levels "
+        "are passed to its constructor.");
 }

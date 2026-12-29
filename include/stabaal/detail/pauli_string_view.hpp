@@ -28,6 +28,9 @@ class PauliStringView {
      */
     [[nodiscard]] bool AnyX(QubitSize num_qubits) const noexcept;
 
+    /** True when both X and Z components are zero at this position. */
+    [[nodiscard]] bool IsIdentityAt(QubitSize index) const noexcept;
+
     /**
      * Get X component of pauli at index.
      * @param index Pauli position in the string.

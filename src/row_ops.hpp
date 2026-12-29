@@ -9,6 +9,11 @@
 
 namespace stabaal::detail {
 
+/** Only the low two bits of a phase exponent matter because i^4 = 1. */
+[[nodiscard]] constexpr unsigned ReducePhase(const PhaseExponent exponent) noexcept {
+    return static_cast<unsigned>(exponent) & 3U;
+}
+
 /**
  * Finish the Cx updates at the pivot, then apply the rotation and optional collapse.
  * Before cleanup, each Z target contributes 1 and each Y target contributes 3
