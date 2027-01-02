@@ -807,6 +807,54 @@ TEST_CASE("Discarding a Bell partner produces an exact maximally mixed qubit",
     CHECK_FALSE(copy.MeasureZ(replacement));
 }
 
+TEST_CASE("Measurement makes a separable purification slot reusable",
+          "[simulator][discard][mixed][measure]") {
+    const bool x_basis{GENERATE(false, true)};
+    constexpr QubitId hidden{64};
+    Simulator<> sim{65};
+    sim.H(0);
+    sim.Cx(0, hidden);
+    if (x_basis) sim.S(hidden);  // An X measurement leaves this partner in a Y eigenstate.
+    sim.H(1);
+    sim.Cx(1, 63);
+    sim.Discard(hidden);
+    sim.Discard(63);
+
+    const auto outcome{x_basis ? sim.MeasureX(0) : sim.MeasureZ(0)};
+    CHECK((x_basis ? sim.MeasureX(0) : sim.MeasureZ(0)) == outcome);
+    CHECK(sim.NumQubits() == 63);
+    CHECK_FALSE(sim.IsDeterministicMeasureX(1));
+    CHECK_FALSE(sim.IsDeterministicMeasureZ(1));
+
+    const auto added{sim.Add()};
+    CHECK(static_cast<QubitSize>(added) == hidden);
+    CHECK(sim.IsDeterministicMeasureZ(added));
+    CHECK_FALSE(sim.MeasureZ(added));
+    CHECK_THROWS_AS(sim.MeasureZ(hidden), std::out_of_range);
+}
+
+TEST_CASE("Postselection compacts multiple separable purification slots",
+          "[simulator][discard][mixed][contract]") {
+    const bool outcome{GENERATE(false, true)};
+    Simulator<> sim{4};
+    sim.X(1);
+    sim.H(3);
+    sim.Cx(3, 0);
+    sim.Cx(3, 2);
+    sim.Discard(0);
+    sim.Discard(2);
+    const auto memory{sim.MemoryUsage()};
+
+    CHECK(sim.PostselectZ(3, outcome) == outcome);
+    CHECK(sim.MemoryUsage() < memory);
+    CHECK(sim.NumQubits() == 2);
+    CHECK(sim.IsDeterministicMeasureZ(3));
+    CHECK(sim.MeasureZ(3) == outcome);
+    CHECK(sim.MeasureZ(1));
+    CHECK_THROWS_AS(sim.MeasureZ(0), std::out_of_range);
+    CHECK_THROWS_AS(sim.MeasureZ(2), std::out_of_range);
+}
+
 TEST_CASE("A partial trace distinguishes classical GHZ correlations from entanglement",
           "[simulator][discard][mixed]") {
     Simulator<> sim{4};

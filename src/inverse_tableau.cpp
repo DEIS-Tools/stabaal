@@ -420,6 +420,38 @@ void InverseTableau::ResetProductSlot(const QubitSize q) noexcept {
     }
 }
 
+void InverseTableau::MakeSlotReusable(const QubitSize q) noexcept {
+    ResetProductSlot(q);
+    SetBit(Flags(kPurificationFlags), q, false);
+    SetBit(Flags(kTombstoneFlags), q, true);
+    ++num_free_slots_;
+    first_free_slot_ = std::min(first_free_slot_, q);
+}
+
+void InverseTableau::ReclaimPurificationSlots() noexcept {
+    if (num_qubits_ == num_slots_ - num_free_slots_) {
+        return;
+    }
+
+    const auto previous_free_slots{num_free_slots_};
+    const auto purification{Flags(kPurificationFlags).first(WordCount(num_slots_))};
+    for (std::size_t word{0}; word < purification.size(); ++word) {
+        auto slots{purification[word]};
+        while (slots != 0) {
+            const auto bit{std::countr_zero(slots)};
+            slots &= slots - 1;
+            const auto q{static_cast<QubitSize>(word * kBitsPerWord + bit)};
+            if (!RequiresPurification(q)) {
+                MakeSlotReusable(q);
+            }
+        }
+    }
+
+    if (num_free_slots_ != previous_free_slots) {
+        Contract();
+    }
+}
+
 void InverseTableau::Discard(const QubitId id) {
     const auto q{ResolveQubit(id)};
     const auto id_slot{static_cast<QubitSize>(id)};
@@ -427,10 +459,6 @@ void InverseTableau::Discard(const QubitId id) {
     if (id_map_capacity_ == 0 && id_mappings_ &&
         Version(id_slot) == std::numeric_limits<std::uint32_t>::max() - 1) {
         MapIds();
-    }
-
-    if (pure) {
-        ResetProductSlot(q);
     }
 
     if (id_mappings_) {
@@ -444,20 +472,14 @@ void InverseTableau::Discard(const QubitId id) {
         }
     }
 
-    SetBit(Flags(kTombstoneFlags), q, pure);
-    SetBit(Flags(kPurificationFlags), q, !pure);
     if (pure) {
-        ++num_free_slots_;
-        first_free_slot_ = std::min(first_free_slot_, q);
+        MakeSlotReusable(q);
+    } else {
+        SetBit(Flags(kPurificationFlags), q, true);
     }
 
     --num_qubits_;
-    try {
-        Contract();
-    } catch (const std::bad_alloc&) {
-        // Discard succeeded. Automatic contraction is best-effort when allocation fails.
-        return;
-    }
+    Contract();
 }
 
 void InverseTableau::RemoveProductSlot(const QubitSize q, const BitWordSpan targets,
@@ -512,7 +534,7 @@ void InverseTableau::RemoveProductSlot(const QubitSize q, const BitWordSpan targ
     --num_slots_;
 }
 
-void InverseTableau::Contract() {
+void InverseTableau::Contract() noexcept try {
     if (num_qubits_ == 0 && highest_id_version_ < std::numeric_limits<std::uint32_t>::max() - 1) {
         words_.reset();
         id_mappings_.reset();
@@ -568,6 +590,9 @@ void InverseTableau::Contract() {
     capacity_ = retained;
     num_free_slots_ = 0;
     first_free_slot_ = kNoSlot;
+} catch (const std::bad_alloc&) {
+    // Contraction failed but the tableau is still valid
+    return;
 }
 
 void InverseTableau::CleanUp(const QubitSize pivot, const ConstBitWordSpan targets,
@@ -629,7 +654,9 @@ bool InverseTableau::RandomMeasurement(const QubitSize q, const Basis b,
     }
 
     Collapse(pivot, pivot_outcome);
-    return Sign(q, b);
+    const auto outcome{Sign(q, b)};
+    ReclaimPurificationSlots();
+    return outcome;
 }
 
 bool InverseTableau::Measure(const QubitSize q, const Basis basis) {
